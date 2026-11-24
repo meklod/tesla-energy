@@ -11,7 +11,9 @@ export function createWorker(page) {
     return {
         async fetch(request, env) {
             const { pathname } = new URL(request.url);
-            if (!request.headers.get("oai-authenticated-user-id")) {
+            // Sites authenticates service checks before dispatch. HEAD only reports connectivity.
+            const checkOnly = pathname === "/api/cloud/read" && request.method === "HEAD";
+            if (!checkOnly && !request.headers.get("oai-authenticated-user-id")) {
                 return json({ message: "Jelentkezz be a Tesla Energy megnyitásához." }, 401);
             }
 
@@ -28,14 +30,15 @@ export function createWorker(page) {
             }
 
             if (!Object.hasOwn(cloudFunctions, pathname)) return new Response(null, { status: 404 });
-            if (request.method !== "POST") {
-                return new Response(null, { status: 405, headers: { Allow: "POST" } });
+            if (!checkOnly && request.method !== "POST") {
+                const allow = pathname === "/api/cloud/read" ? "POST, HEAD" : "POST";
+                return new Response(null, { status: 405, headers: { Allow: allow } });
             }
             const fetchSite = request.headers.get("Sec-Fetch-Site");
             if (fetchSite && fetchSite !== "same-origin") {
                 return json({ message: "A művelet a Tesla Energy oldaláról érhető el." }, 403);
             }
-            if (request.headers.get("Content-Type")?.split(";")[0].trim() !== "application/json") {
+            if (!checkOnly && request.headers.get("Content-Type")?.split(";")[0].trim() !== "application/json") {
                 return json({ message: "Érvénytelen felhős kérés." }, 415);
             }
             if (!env.TESLA_SUPABASE_URL || !env.TESLA_SUPABASE_KEY || !env.TESLA_SHARED_INVITE) {
@@ -52,20 +55,35 @@ export function createWorker(page) {
                 args.expected_version = body.expected_version;
             }
 
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 12000);
             try {
-                const response = await fetch(new URL(`/rest/v1/rpc/${cloudFunctions[pathname]}`, env.TESLA_SUPABASE_URL), {
+                const url = new URL(`/rest/v1/rpc/${cloudFunctions[pathname]}`, env.TESLA_SUPABASE_URL).href;
+                const response = await fetch(url, {
                     method: "POST",
                     headers: { apikey: env.TESLA_SUPABASE_KEY, "Content-Type": "application/json" },
                     body: JSON.stringify(args),
                     redirect: "error",
-                    signal: AbortSignal.timeout(12000),
+                    signal: controller.signal,
                 });
-                return new Response(response.body, {
+                const body = await response.text();
+                if (checkOnly) {
+                    const rows = response.ok ? JSON.parse(body) : null;
+                    const readable = Array.isArray(rows) && rows.length === 1 && Object.hasOwn(rows[0] ?? {}, "version");
+                    return new Response(null, { status: readable ? 200 : 502, headers: { "Cache-Control": "private, no-store" } });
+                }
+                return new Response(body || null, {
                     status: response.status,
                     headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
                 });
-            } catch {
+            } catch (error) {
+                const message = String(error?.message ?? error)
+                    .replaceAll(env.TESLA_SUPABASE_KEY, "[redacted]")
+                    .replaceAll(env.TESLA_SHARED_INVITE, "[redacted]");
+                console.warn("Tesla cloud request failed", pathname, error?.name, message.slice(0, 240));
                 return json({ message: "A közös felhő átmenetileg nem érhető el." }, 502);
+            } finally {
+                clearTimeout(timeout);
             }
         },
     };
