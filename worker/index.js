@@ -63,9 +63,12 @@ export function createWorker(page) {
                     method: "POST",
                     headers: { apikey: env.TESLA_SUPABASE_KEY, "Content-Type": "application/json" },
                     body: JSON.stringify(args),
-                    redirect: "error",
+                    redirect: "manual",
                     signal: controller.signal,
                 });
+                if (response.status >= 300 && response.status < 400) {
+                    throw new Error("Unexpected redirect from Supabase");
+                }
                 const body = await response.text();
                 if (checkOnly) {
                     const rows = response.ok ? JSON.parse(body) : null;
